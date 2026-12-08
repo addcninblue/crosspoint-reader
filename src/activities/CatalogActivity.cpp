@@ -152,15 +152,20 @@ void CatalogActivity::beginDownload(const std::string& title) {
   requestUpdate(true);
 }
 
-void CatalogActivity::onDownloadProgress(const size_t downloaded, const size_t total) {
-  downloadProgress = downloaded;
-  downloadTotal = total;
+bool CatalogActivity::pumpCancelInput() {
   // Home cancels immediately; other configured actions are deferred to the
   // next main-loop pass by the transfer input pump.
   mappedInput.update(true);
   if (mappedInput.wasReleased(MappedInputManager::Button::Back)) cancelDownload = true;
   if (mappedInput.wasHomeGesture()) cancelDownload = goHomeAfterCancel = true;
   routeTouch(mappedInput);
+  return !cancelDownload;
+}
+
+void CatalogActivity::onDownloadProgress(const size_t downloaded, const size_t total) {
+  downloadProgress = downloaded;
+  downloadTotal = total;
+  pumpCancelInput();
   const int percent = total > 0 ? static_cast<int>(static_cast<uint64_t>(downloaded) * 100 / total) : 0;
   const unsigned long now = millis();
   if (percent >= 100 || lastRenderedPercent < 0 || percent >= lastRenderedPercent + 5 ||

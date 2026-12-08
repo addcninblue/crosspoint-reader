@@ -12,6 +12,7 @@
 #include "activities/CatalogActivity.h"
 #include "network/OpdsHttpTransport.h"
 
+class OpdsNewIssues;
 struct DetailsSpec;
 
 /**
@@ -35,7 +36,13 @@ class OpdsBookBrowserActivity final : public CatalogActivity {
   // a ListItem vector per render.
   std::vector<freeink::ui::ListItem> rowItems;
   void rebuildRowItems();
-  std::vector<std::string> navigationHistory;
+  // What Back restores.
+  struct NavigationFrame {
+    std::string path;
+    std::string searchQuery;
+    std::string listStartPath;
+  };
+  std::vector<NavigationFrame> navigationHistory;
   std::string currentPath;
   // The active search query. While browsing its results the header shows it
   // (quoted, library-view convention) instead of the server name, and
@@ -43,9 +50,8 @@ class OpdsBookBrowserActivity final : public CatalogActivity {
   std::string searchQuery;
   // Quoted form of searchQuery for the header; derived by setSearchQuery().
   std::string headerSearchTitle;
-  // searchQuery per navigationHistory entry, pushed/popped in lockstep, so
-  // Back restores the search term (or its absence) of the feed it returns to.
-  std::vector<std::string> searchQueryHistory;
+  // First page of the current list: currentPath before any pagination link was followed.
+  std::string listStartPath;
   // Raw pagination hrefs of the current feed: following them keeps the
   // search-term header (page 2 of results is still the same search).
   std::string pageNextHref;
@@ -123,6 +129,20 @@ class OpdsBookBrowserActivity final : public CatalogActivity {
   static bool parseUnlockResponse(const std::string& response, LcpWrappedKey* wrapped, int64_t* expiresAt);
   std::string downloadDestination(const OpdsEntry& book) const;
   bool verifyAndRegisterEpub(const std::string& filename);
+  // Downloads with the catalog's credentials, signing in again once on a 401.
+  HttpDownloader::DownloadError downloadWithAuth(const std::string& url, const std::string& filename);
+  // Notes a dated issue as downloaded from this catalog. True when there was nothing to note.
+  bool recordIssue(const OpdsEntry& book) const;
+
+  // "Download all new": a row above a list of dated issues. See docs/opds-download-all-new.md.
+  enum class NewIssuesResult { Done, Cancelled, Failed };  // Failed: fail() was called
+  static bool isDownloadNewRow(const OpdsEntry& entry);
+  void downloadNewIssues();
+  NewIssuesResult scanNewIssues(OpdsNewIssues& issues);
+  NewIssuesResult downloadQueuedIssues(const OpdsNewIssues& issues, unsigned& downloaded);
+  void showNewIssuesSummary(const OpdsNewIssues& issues, unsigned downloaded);
+  void setProgressMessage(std::string message);
+  std::string summaryNotes;  // second paragraph of the State::DONE screen
   // Fulfilled LCP book awaiting its passphrase (path + parsed license).
   freeink::content::LcpLicense pendingLcpLicense;
   // Raw license JSON, kept verbatim for the /unlock request body.
@@ -130,6 +150,7 @@ class OpdsBookBrowserActivity final : public CatalogActivity {
   std::string pendingLcpPath;
 
   void fetchFeed(const std::string& path);
+  void failFeed(freeink::opds::OpdsClient::FetchStatus status);
   void releaseEntries();
   void navigateToEntry(const OpdsEntry& entry);
   void navigateBack();

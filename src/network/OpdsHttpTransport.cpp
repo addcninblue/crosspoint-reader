@@ -19,7 +19,12 @@ fo::HttpResult OpdsHttpTransport::get(const std::string& url, const fo::HttpAuth
   options.captureErrorBody = captureErrorBody;
   options.statusOut = &result.status;
   if (captureErrorBody) options.wwwAuthenticateOut = &result.wwwAuthenticate;
-  result.ok = HttpDownloader::fetchUrl(url, onChunk, options);
+  result.ok = HttpDownloader::fetchUrl(
+      url,
+      [this, &onChunk](const uint8_t* data, const size_t len) {
+        return (!chunkGuard || chunkGuard(chunkGuardCtx)) && onChunk(data, len);
+      },
+      options);
   result.redirected = HttpDownloader::lastAnswerRedirected();
   return result;
 }
