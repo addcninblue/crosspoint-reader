@@ -20,30 +20,6 @@ jobs:
           - release_env: gh_release
             rc_env: gh_release_rc
             device: x3-x4
-          - release_env: sticky-gh_release
-            rc_env: sticky-gh_release_rc
-            device: sticky
-          - release_env: x4pro-gh_release
-            rc_env: x4pro-gh_release_rc
-            device: x4pro
-          - release_env: x4c-gh_release
-            rc_env: x4c-gh_release_rc
-            device: x4c
-          - release_env: papermono-gh_release
-            rc_env: papermono-gh_release_rc
-            device: papermono
-          - release_env: metalio_eink4-gh_release
-            rc_env: metalio_eink4-gh_release_rc
-            device: metalio_eink4
-          - release_env: eego_a4-gh_release
-            rc_env: eego_a4-gh_release_rc
-            device: eego_a4
-          - release_env: picco-gh_release
-            rc_env: picco-gh_release_rc
-            device: picco
-          - release_env: onepage-gh_release
-            rc_env: onepage-gh_release_rc
-            device: onepage
     steps:
       - uses: actions/checkout@v6
         with:
@@ -53,13 +29,21 @@ jobs:
       - name: Validate release version
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
-          version="${RELEASE_TAG#v}"
+          # OTA puts the raw tag in the asset name, so a "v" prefix is not allowed.
           configured_version="$(sed -n 's/^version = //p' platformio.ini | head -n1)"
-          if [ "${{ github.event.release.prerelease }}" = "true" ]; then
-            test "$version" = "${configured_version}rc"
-          else
-            test "$version" = "$configured_version"
+          if [[ ! "$configured_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::platformio.ini version '$configured_version' is not major.minor.patch."
+            exit 1
+          fi
+          expected_tag="$configured_version"
+          if [ "$PRERELEASE" = "true" ]; then
+            expected_tag="${configured_version}rc"
+          fi
+          if [ "$RELEASE_TAG" != "$expected_tag" ]; then
+            echo "::error::Release tag '$RELEASE_TAG' must be '$expected_tag'."
+            exit 1
           fi
 
       - uses: actions/setup-python@v6
@@ -115,8 +99,7 @@ jobs:
           PIO_ENV: ${{ github.event.release.prerelease && matrix.rc_env || matrix.release_env }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          version="${RELEASE_TAG#v}"
-          asset="crosspoint-${version}-${{ matrix.device }}.bin"
+          asset="crosspoint-${RELEASE_TAG}-${{ matrix.device }}.bin"
           cp ".pio/build/${PIO_ENV}/firmware.bin" "$asset"
           echo "name=$asset" >> "$GITHUB_OUTPUT"
 
@@ -168,11 +151,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          version="${RELEASE_TAG#v}"
-          for device in x3-x4 sticky x4pro x4c papermono metalio_eink4 eego_a4 picco onepage; do
-            test -f "dist/crosspoint-${version}-${device}.bin"
-          done
-          test "$(find dist -maxdepth 1 -type f -name 'crosspoint-*.bin' | wc -l)" -eq 9
+          test -f "dist/crosspoint-${RELEASE_TAG}-x3-x4.bin"
+          test "$(find dist -maxdepth 1 -type f -name 'crosspoint-*.bin' | wc -l)" -eq 1
           test -s dist/LICENSE
           gh release upload "$RELEASE_TAG" dist/crosspoint-*.bin dist/LICENSE \
             --repo "$GITHUB_REPOSITORY" --clobber
