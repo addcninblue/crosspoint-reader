@@ -18,6 +18,7 @@
 #include <Util.h>
 #include <WolfsslCrypto.h>
 
+#include <algorithm>
 #include <iterator>
 
 #include "BookKey.h"
@@ -27,6 +28,7 @@
 #include "OpdsTokenStore.h"
 #include "activities/util/DetailsActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
+#include "components/CatalogScreens.h"
 #include "components/UITheme.h"
 #include "components/icons/opdsIcons.h"
 #include "network/HttpDownloader.h"
@@ -34,6 +36,8 @@
 #include "util/BookCacheUtils.h"
 #include "util/OpdsFeedError.h"
 #include "util/OpdsFilename.h"
+#include "util/OpdsIssue.h"
+#include "util/OpdsNewIssues.h"
 #include "util/UrlUtils.h"
 
 namespace fui = freeink::ui;
@@ -98,6 +102,7 @@ void OpdsBookBrowserActivity::onEnter() {
   opdsClient.resetAuthState();
   opdsClient.setAcceptLanguage(uiAcceptLanguage());
   opdsClient.onStatus(&OpdsBookBrowserActivity::onClientStatus, this);
+  OpdsNewIssues::removeLeftover();
 
   state = State::CHECK_WIFI;
   statusMessage = tr(STR_CHECKING_WIFI);
@@ -117,10 +122,22 @@ void OpdsBookBrowserActivity::onExit() {
 void OpdsBookBrowserActivity::activateIndex(const int index) {
   app.clearTapFlash();
   const auto& entry = entries[index];
+  if (isDownloadNewRow(entry)) {
+    downloadNewIssues();
+    return;
+  }
   entry.type == OpdsEntryType::BOOK ? openPublicationDetail(entry) : navigateToEntry(entry);
 }
 
 bool OpdsBookBrowserActivity::handleCustomInput() {
+  if (state == State::DONE) {
+    int x = 0, y = 0;
+    if (mappedInput.wasReleased(MappedInputManager::Button::Confirm) ||
+        mappedInput.wasReleased(MappedInputManager::Button::Back) || mappedInput.wasScreenTapped(x, y)) {
+      startBrowse();
+    }
+    return true;
+  }
   if (state == State::BROWSING &&
       (!pageNextHref.empty() || !pagePrevHref.empty() || !pageFirstHref.empty() || !pageLastHref.empty())) {
     // On a paginated feed the side buttons belong to feed pages exclusively.
@@ -194,6 +211,10 @@ const char* OpdsBookBrowserActivity::browserTitle() const {
 void OpdsBookBrowserActivity::buildScreen(UiScreen& screen) {
   screenHeader(screen, browserTitle());
   if (buildStatusScreen(screen, /*boldError=*/false, /*showDownloadTotal=*/true)) return;
+  if (state == State::DONE) {
+    catalogCenteredBlock(screen, {{statusMessage.c_str(), true}, {summaryNotes.c_str()}});
+    return;
+  }
   buildBrowsingScreen(screen);
 }
 
@@ -316,6 +337,23 @@ void OpdsBookBrowserActivity::downloadFinished(bool) {
   startBrowse();
 }
 
+void OpdsBookBrowserActivity::failFeed(const freeink::opds::OpdsClient::FetchStatus status) {
+  switch (status) {
+    case freeink::opds::OpdsClient::FetchStatus::CredentialsMissing:
+      fail(StrId::STR_SET_CREDENTIALS_FIRST);
+      break;
+    case freeink::opds::OpdsClient::FetchStatus::AuthFailed:
+      fail(HttpDownloader::lastAnswerRedirected() ? StrId::STR_FEED_REDIRECTED : StrId::STR_OPDS_AUTH_FAILED);
+      break;
+    case freeink::opds::OpdsClient::FetchStatus::ParseFailed:
+      fail(StrId::STR_PARSE_FEED_FAILED);
+      break;
+    default:
+      fail(feedFailureMessage());
+      break;
+  }
+}
+
 void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
   if (server.url.empty()) {
     fail(StrId::STR_NO_SERVER_URL);
@@ -329,20 +367,7 @@ void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
   // only when an auth handshake actually ran.
   if (opdsClient.tokensDirty()) persistTokens();
   if (status != freeink::opds::OpdsClient::FetchStatus::Ok) {
-    switch (status) {
-      case freeink::opds::OpdsClient::FetchStatus::CredentialsMissing:
-        fail(StrId::STR_SET_CREDENTIALS_FIRST);
-        break;
-      case freeink::opds::OpdsClient::FetchStatus::AuthFailed:
-        fail(HttpDownloader::lastAnswerRedirected() ? StrId::STR_FEED_REDIRECTED : StrId::STR_OPDS_AUTH_FAILED);
-        break;
-      case freeink::opds::OpdsClient::FetchStatus::ParseFailed:
-        fail(StrId::STR_PARSE_FEED_FAILED);
-        break;
-      default:
-        fail(feedFailureMessage());
-        break;
-    }
+    failFeed(status);
     return;
   }
 
@@ -373,6 +398,16 @@ void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
   // the old selection.
   nav.reset();
   entries = parser.takeEntries();
+
+  // The parser leaves spare capacity, so the row does not reallocate the feed.
+  OpdsIssue issue;
+  if (entries.size() < entries.capacity() && std::any_of(entries.begin(), entries.end(), [&](const OpdsEntry& entry) {
+        return entry.type == OpdsEntryType::BOOK && parseOpdsIssue(entry.title, issue);
+      })) {
+    OpdsEntry row;  // navigation without an href: see isDownloadNewRow()
+    row.title = tr(STR_OPDS_DOWNLOAD_NEW);
+    entries.insert(entries.begin(), std::move(row));
+  }
 
   // Pagination is a bottom tab bar (buildPaginationBar), not list rows.
   auto facetRows = parser.takeFacetEntries();
@@ -454,14 +489,15 @@ void OpdsBookBrowserActivity::releaseEntries() {
 }
 
 void OpdsBookBrowserActivity::navigateToEntry(const OpdsEntry& entry) {
-  navigationHistory.push_back(currentPath);
-  searchQueryHistory.push_back(searchQuery);
+  navigationHistory.push_back({currentPath, searchQuery, listStartPath});
   // Following a results page (first/previous/next/last) stays within the
   // same search; any other navigation leaves it.
-  if (!isPaginationHref(entry.href)) setSearchQuery("");
+  const bool samePagedList = isPaginationHref(entry.href);
+  if (!samePagedList) setSearchQuery("");
   // Resolve to a full URL so sub-sub-navigation retains parent path context
   const std::string feedUrl = UrlUtils::buildUrl(server.url, currentPath);
   currentPath = UrlUtils::buildUrl(feedUrl, entry.href);
+  if (!samePagedList) listStartPath = currentPath;
 
   startBrowse();
 }
@@ -471,12 +507,11 @@ void OpdsBookBrowserActivity::navigateBack() {
     onGoHome();
     return;
   }
-  currentPath = navigationHistory.back();
+  NavigationFrame& previous = navigationHistory.back();
+  currentPath = std::move(previous.path);
+  setSearchQuery(previous.searchQuery);
+  listStartPath = std::move(previous.listStartPath);
   navigationHistory.pop_back();
-  if (!searchQueryHistory.empty()) {
-    setSearchQuery(searchQueryHistory.back());
-    searchQueryHistory.pop_back();
-  }
   startBrowse();
 }
 
@@ -507,7 +542,7 @@ std::string OpdsBookBrowserActivity::downloadDestination(const OpdsEntry& book) 
 
 // A purchase link (or any misbehaving endpoint) can answer 200 with an HTML
 // page; a real EPUB is a ZIP container. Check the magic before accepting the
-// file, then register it with the caches. False = rejected (fail() called).
+// file, then register it with the caches. False = rejected.
 bool OpdsBookBrowserActivity::verifyAndRegisterEpub(const std::string& filename) {
   uint8_t magic[4] = {0};
   {
@@ -520,7 +555,6 @@ bool OpdsBookBrowserActivity::verifyAndRegisterEpub(const std::string& filename)
   if (!(magic[0] == 'P' && magic[1] == 'K' && magic[2] == 3 && magic[3] == 4)) {
     LOG_ERR("OPDS", "Downloaded file is not an EPUB (magic %02x%02x%02x%02x)", magic[0], magic[1], magic[2], magic[3]);
     Storage.remove(filename.c_str());
-    fail(StrId::STR_OPDS_NOT_A_BOOK);
     return false;
   }
   clearBookCache(filename);
@@ -563,17 +597,30 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book) {
     releaseEntries();
   }
 
-  HttpDownloader::DownloadError result;
+  const auto result = downloadWithAuth(downloadUrl, filename);
+  if (result == HttpDownloader::OK) {
+    if (!verifyAndRegisterEpub(filename)) {
+      fail(StrId::STR_OPDS_NOT_A_BOOK);
+      return;
+    }
+    recordIssue(book);  // best effort: the book itself is saved
+  }
+  finishDownload(result);
+}
+
+HttpDownloader::DownloadError OpdsBookBrowserActivity::downloadWithAuth(const std::string& url,
+                                                                        const std::string& filename) {
+  HttpDownloader::DownloadError result = HttpDownloader::HTTP_ERROR;
   for (int attempt = 0; attempt < 2; ++attempt) {
     {
-      const freeink::opds::HttpAuth dlAuth = opdsClient.downloadAuth(downloadUrl);
+      const freeink::opds::HttpAuth dlAuth = opdsClient.downloadAuth(url);
       std::vector<HttpDownloader::Header> headers = dlAuth.headers;
       if (!dlAuth.bearer.empty()) headers.push_back({"Authorization", "Bearer " + dlAuth.bearer});
-      result = downloadFile(downloadUrl, filename, dlAuth.username, dlAuth.password, headers);
+      result = downloadFile(url, filename, dlAuth.username, dlAuth.password, headers);
     }
     if (attempt != 0 || result != HttpDownloader::UNAUTHORIZED || HttpDownloader::lastStatus() != 401 ||
         HttpDownloader::lastAnswerRedirected() ||
-        freeink::fetchOrigin(downloadUrl) !=
+        freeink::fetchOrigin(url) !=
             freeink::fetchOrigin(server.url.empty() ? std::string() : UrlUtils::ensureProtocol(server.url)) ||
         cancelDownload)
       break;
@@ -582,7 +629,7 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book) {
       RenderLock lock;
       title = std::move(statusMessage);
     }
-    const bool authenticated = opdsClient.authenticateDownload(downloadUrl);
+    const bool authenticated = opdsClient.authenticateDownload(url);
     {
       RenderLock lock;
       statusMessage = std::move(title);
@@ -594,9 +641,154 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book) {
     }
     if (!authenticated) break;
   }
+  return result;
+}
 
-  if (result == HttpDownloader::OK && !verifyAndRegisterEpub(filename)) return;
-  finishDownload(result);
+bool OpdsBookBrowserActivity::recordIssue(const OpdsEntry& book) const {
+  OpdsIssue issue;
+  return !parseOpdsIssue(book.title, issue) ||
+         recordOpdsIssue(opdsSourceKey(server.url, server.username), issue, opdsIssueKey(book.id, book.title));
+}
+
+// The feed parsers drop navigation entries without an href, so a server cannot produce this row.
+bool OpdsBookBrowserActivity::isDownloadNewRow(const OpdsEntry& entry) {
+  return entry.type == OpdsEntryType::NAVIGATION && entry.href.empty();
+}
+
+void OpdsBookBrowserActivity::downloadNewIssues() {
+  beginDownload(tr(STR_OPDS_CHECKING_NEW));
+  {
+    RenderLock lock;
+    releaseEntries();  // every path below reloads the feed
+    if (auto* fcm = renderer.getFontCacheManager()) fcm->releaseSdFontCaches();
+  }
+  auto result = NewIssuesResult::Failed;
+  {
+    auto issues = makeUniqueNoThrow<OpdsNewIssues>(opdsSourceKey(server.url, server.username));
+    if (!issues) {
+      LOG_ERR("OPDS", "OOM: %u byte download list", static_cast<unsigned>(sizeof(OpdsNewIssues)));
+      fail(StrId::STR_MEMORY_ERROR);
+      return;
+    }
+    unsigned downloaded = 0;
+    result = scanNewIssues(*issues);
+    if (result == NewIssuesResult::Done) result = downloadQueuedIssues(*issues, downloaded);
+    if (result == NewIssuesResult::Done) showNewIssuesSummary(*issues, downloaded);
+  }
+  if (result == NewIssuesResult::Cancelled) finishDownload(HttpDownloader::ABORTED);
+}
+
+// Reads the whole list before any download: the order of a feed is not guaranteed, and a download
+// moves the checkpoint past everything older.
+OpdsBookBrowserActivity::NewIssuesResult OpdsBookBrowserActivity::scanNewIssues(OpdsNewIssues& issues) {
+  if (!issues.begin()) {
+    fail(StrId::STR_OPDS_NEW_STORAGE_ERROR);
+    return NewIssuesResult::Failed;
+  }
+  opdsTransport.setChunkGuard([](void* ctx) { return static_cast<OpdsBookBrowserActivity*>(ctx)->pumpCancelInput(); },
+                              this);
+  const ScopedCleanup clearGuard{[this] { opdsTransport.setChunkGuard(nullptr, nullptr); }};
+
+  std::string url = UrlUtils::buildUrl(server.url, listStartPath);
+  for (unsigned page = 1;; ++page) {
+    if (!issues.visitPage(url)) {
+      fail(StrId::STR_OPDS_NEW_INCOMPLETE);
+      return NewIssuesResult::Failed;
+    }
+    setProgressMessage(std::string(tr(STR_OPDS_CHECKING_NEW)) + " (" + std::to_string(page) + ")");
+    std::string next;
+    {
+      OpdsFeedParser parser;
+      const auto status = opdsClient.fetchFeed(url, parser);
+      if (opdsClient.tokensDirty()) persistTokens();
+      if (!pumpCancelInput()) return NewIssuesResult::Cancelled;
+      if (status != freeink::opds::OpdsClient::FetchStatus::Ok) {
+        failFeed(status);
+        return NewIssuesResult::Failed;
+      }
+      next = parser.getNextPageUrl();
+      const bool truncated = parser.truncated();
+      const auto added = issues.addPage(parser.takeEntries(), truncated, url);
+      if (added != OpdsNewIssues::PageResult::Ok) {
+        fail(added == OpdsNewIssues::PageResult::Incomplete ? StrId::STR_OPDS_NEW_INCOMPLETE
+                                                            : StrId::STR_OPDS_NEW_STORAGE_ERROR);
+        return NewIssuesResult::Failed;
+      }
+    }
+    if (next.empty()) break;
+    url = UrlUtils::buildUrl(url, next);
+  }
+  if (!issues.finishScan()) {
+    fail(StrId::STR_OPDS_NEW_STORAGE_ERROR);
+    return NewIssuesResult::Failed;
+  }
+  return NewIssuesResult::Done;
+}
+
+// Oldest first, stopping at the first failure: the checkpoint then still precedes every issue that
+// was not downloaded, and the next run retries them.
+OpdsBookBrowserActivity::NewIssuesResult OpdsBookBrowserActivity::downloadQueuedIssues(const OpdsNewIssues& issues,
+                                                                                       unsigned& downloaded) {
+  OpdsEntry book;
+  for (size_t i = 0; i < issues.size(); ++i) {
+    if (!pumpCancelInput()) return NewIssuesResult::Cancelled;
+    if (!issues.read(i, book)) {
+      LOG_ERR("OPDS", "Cannot read the download list");
+      fail(StrId::STR_OPDS_NEW_STORAGE_ERROR);
+      return NewIssuesResult::Failed;
+    }
+    const std::string label = std::to_string(i + 1) + "/" + std::to_string(issues.size()) + ": " + book.title;
+    setProgressMessage(label);
+    const std::string filename = unusedOpdsBookPath(downloadDestination(book));
+    const auto result = filename.empty() ? HttpDownloader::FILE_ERROR : downloadWithAuth(book.href, filename);
+    if (result == HttpDownloader::ABORTED) return NewIssuesResult::Cancelled;
+    if (result != HttpDownloader::OK) {
+      LOG_ERR("OPDS", "Issue download failed: %d", static_cast<int>(result));
+      fail(StrId::STR_DOWNLOAD_FAILED, label);
+      return NewIssuesResult::Failed;
+    }
+    if (!verifyAndRegisterEpub(filename)) {
+      fail(StrId::STR_OPDS_NOT_A_BOOK, label);
+      return NewIssuesResult::Failed;
+    }
+    if (!recordIssue(book)) {
+      Storage.remove(filename.c_str());  // the next run would save it a second time
+      fail(StrId::STR_OPDS_NEW_STORAGE_ERROR, label);
+      return NewIssuesResult::Failed;
+    }
+    ++downloaded;
+  }
+  return NewIssuesResult::Done;
+}
+
+void OpdsBookBrowserActivity::showNewIssuesSummary(const OpdsNewIssues& issues, const unsigned downloaded) {
+  char count[64];
+  snprintf(count, sizeof(count), tr(STR_OPDS_NEW_COUNT), downloaded);
+  std::string notes;
+  const auto addNote = [&notes](const bool show, const char* text) {
+    if (!show) return;
+    if (!notes.empty()) notes += ' ';
+    notes += text;
+  };
+  addNote(issues.hasMore(), tr(STR_OPDS_NEW_MORE));
+  addNote(issues.skippedUnseeded(), tr(STR_OPDS_NEW_UNSEEDED));
+  addNote(issues.skippedUnsupported(), tr(STR_OPDS_NEW_UNSUPPORTED));
+  {
+    RenderLock lock;
+    statusMessage = downloaded > 0 ? count : tr(STR_OPDS_NEW_NONE);
+    summaryNotes = std::move(notes);
+    state = State::DONE;
+  }
+  requestUpdate();
+}
+
+void OpdsBookBrowserActivity::setProgressMessage(std::string message) {
+  {
+    RenderLock lock;
+    statusMessage = std::move(message);
+    downloadProgress = downloadTotal = 0;
+  }
+  requestUpdate(true);
 }
 
 // LCP acquisition: the href is a small license document (.lcpl), not the
@@ -663,7 +855,10 @@ void OpdsBookBrowserActivity::downloadLcpBook(const OpdsEntry& book) {
     finishDownload(result);
     return;
   }
-  if (!verifyAndRegisterEpub(filename)) return;
+  if (!verifyAndRegisterEpub(filename)) {
+    fail(StrId::STR_OPDS_NOT_A_BOOK);
+    return;
+  }
 
   pendingLcpLicense = std::move(license);
   pendingLcpLicenseText = std::move(licenseText);
@@ -1069,10 +1264,10 @@ void OpdsBookBrowserActivity::performSearch(const std::string& query) {
       searchTemplateBase.empty() ? UrlUtils::buildUrl(server.url, currentPath) : searchTemplateBase;
   const std::string url = UrlUtils::buildUrl(base, expanded);
 
-  navigationHistory.push_back(currentPath);
-  searchQueryHistory.push_back(searchQuery);
+  navigationHistory.push_back({currentPath, searchQuery, listStartPath});
   setSearchQuery(query);
   currentPath = url;
+  listStartPath = url;
 
   startBrowse();
 }

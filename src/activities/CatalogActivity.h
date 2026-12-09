@@ -66,6 +66,8 @@ class CatalogActivity : public UiListActivity {
   void launchWifiSelection();
   void launchSearch();
   void beginDownload(const std::string& title);
+  // Reads input while a transfer blocks the main loop. False once the user cancelled.
+  bool pumpCancelInput();
   // `detail` (e.g. "HTTP 404") follows the failure message when not empty.
   void finishDownload(HttpDownloader::DownloadError result, const std::string& detail = {});
   // postBody non-null turns the transfer into a POST of that body (e.g. an
