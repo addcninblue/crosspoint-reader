@@ -8,6 +8,7 @@
 
 namespace {
 using PageResult = OpdsNewBooks::PageResult;
+using Titles = std::vector<std::string>;
 
 constexpr const char* QUEUE = "/.crosspoint/opds_new.tmp";
 constexpr const char* PAGE = "http://host/opds/list";
@@ -23,8 +24,8 @@ OpdsEntry book(const std::string& title) {
 
 std::string path(const OpdsEntry& entry) { return "/Books/" + entry.title + ".epub"; }
 
-std::vector<std::string> titles(const OpdsNewBooks& books) {
-  std::vector<std::string> out;
+Titles titles(const OpdsNewBooks& books) {
+  Titles out;
   for (size_t i = 0; i < books.size(); ++i) {
     OpdsEntry entry;
     EXPECT_TRUE(books.read(i, entry));
@@ -32,23 +33,28 @@ std::vector<std::string> titles(const OpdsNewBooks& books) {
   }
   return out;
 }
-using Titles = std::vector<std::string>;
 
 class OpdsNewBooksTest : public ::testing::Test {
  protected:
   void SetUp() override { fake::reset(); }
 };
 
-TEST_F(OpdsNewBooksTest, QueuesUpToTheFirstBookOnTheCardOldestFirst) {
+TEST_F(OpdsNewBooksTest, QueuesSupportedBooksAcrossPagesOldestFirst) {
   fake::add("/Books/c.epub");
-  OpdsNewBooks books;
-  ASSERT_TRUE(books.begin());
   OpdsEntry nav;
   nav.title = "More";
   nav.href = "/more";
-  EXPECT_EQ(books.addPage({book("e"), nav, book("d"), book("c"), book("b")}, PAGE, path), PageResult::Found);
+  OpdsEntry buy = book("buy");
+  buy.purchase = true;
+  OpdsEntry lcp = book("lcp");
+  lcp.lcpLicense = true;
+  OpdsNewBooks books;
+  ASSERT_TRUE(books.begin());
+  EXPECT_EQ(books.addPage({book("e"), nav, buy, book("d")}, PAGE, path), PageResult::NextPage);
+  EXPECT_EQ(books.addPage({lcp, book("c"), book("b")}, PAGE, path), PageResult::Found);
   ASSERT_TRUE(books.finish());
   EXPECT_EQ(titles(books), (Titles{"d", "e"}));
+  EXPECT_TRUE(books.skippedUnsupported());
 
   OpdsEntry first;
   ASSERT_TRUE(books.read(0, first));
@@ -57,35 +63,14 @@ TEST_F(OpdsNewBooksTest, QueuesUpToTheFirstBookOnTheCardOldestFirst) {
   EXPECT_FALSE(books.read(2, first));
 }
 
-TEST_F(OpdsNewBooksTest, FollowsPagesUntilTheBookOnTheCard) {
-  fake::add("/Books/b.epub");
-  OpdsNewBooks books;
-  ASSERT_TRUE(books.begin());
-  EXPECT_EQ(books.addPage({book("d"), book("c")}, PAGE, path), PageResult::NextPage);
-  EXPECT_EQ(books.addPage({book("b"), book("a")}, PAGE, path), PageResult::Found);
-  ASSERT_TRUE(books.finish());
-  EXPECT_EQ(titles(books), (Titles{"c", "d"}));
-}
-
-TEST_F(OpdsNewBooksTest, NewestBookOnTheCardQueuesNothing) {
-  fake::add("/Books/b.epub");
+TEST_F(OpdsNewBooksTest, BackupOfNewestBookQueuesNothing) {
+  fake::add("/Books/b.epub.bak");
   OpdsNewBooks books;
   ASSERT_TRUE(books.begin());
   EXPECT_EQ(books.addPage({book("b"), book("a")}, PAGE, path), PageResult::Found);
   EXPECT_EQ(books.size(), 0u);
 }
 
-TEST_F(OpdsNewBooksTest, BackupOfAnInterruptedReplacementCountsAsOnTheCard) {
-  fake::add("/Books/b.epub.bak");
-  OpdsNewBooks books;
-  ASSERT_TRUE(books.begin());
-  EXPECT_EQ(books.addPage({book("c"), book("b")}, PAGE, path), PageResult::Found);
-  EXPECT_EQ(books.size(), 1u);
-  EXPECT_TRUE(opdsBookOnCard("/Books/b.epub"));
-  EXPECT_FALSE(opdsBookOnCard("/Books/c.epub"));
-}
-
-// Another folder or file name format gives other paths, so nothing matches.
 TEST_F(OpdsNewBooksTest, NoBookOnTheCardNeverFindsAStart) {
   fake::add("/Other/b.epub");
   OpdsNewBooks books;
@@ -102,20 +87,6 @@ TEST_F(OpdsNewBooksTest, StopsWhenTheListIsFull) {
   EXPECT_EQ(books.size(), OpdsNewBooks::MAX_BOOKS);
 }
 
-TEST_F(OpdsNewBooksTest, SkipsBooksThatNeedAnotherStep) {
-  fake::add("/Books/a.epub");
-  OpdsEntry buy = book("buy");
-  buy.purchase = true;
-  OpdsEntry lcp = book("lcp");
-  lcp.lcpLicense = true;
-  OpdsNewBooks books;
-  ASSERT_TRUE(books.begin());
-  EXPECT_EQ(books.addPage({buy, book("b"), lcp, book("a")}, PAGE, path), PageResult::Found);
-  ASSERT_TRUE(books.finish());
-  EXPECT_EQ(titles(books), (Titles{"b"}));
-  EXPECT_TRUE(books.skippedUnsupported());
-}
-
 TEST_F(OpdsNewBooksTest, ReportsWriteFailureAndRemovesTheListFile) {
   {
     OpdsNewBooks books;
@@ -128,10 +99,9 @@ TEST_F(OpdsNewBooksTest, ReportsWriteFailureAndRemovesTheListFile) {
 }
 
 TEST_F(OpdsNewBooksTest, ReportsReadFailure) {
-  fake::add("/Books/a.epub");
   OpdsNewBooks books;
   ASSERT_TRUE(books.begin());
-  EXPECT_EQ(books.addPage({book("b"), book("a")}, PAGE, path), PageResult::Found);
+  EXPECT_EQ(books.addPage({book("b")}, PAGE, path), PageResult::NextPage);
   ASSERT_TRUE(books.finish());
   fake::failRead = 0;
   OpdsEntry entry;
