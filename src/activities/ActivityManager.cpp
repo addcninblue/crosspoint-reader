@@ -91,6 +91,9 @@ void ActivityManager::renderTaskLoop() {
       const uint32_t renderingVisit = screenVisit;
       currentActivity->render(std::move(lock));
       paintedVisit.store(renderingVisit, std::memory_order_release);
+#if CROSSPOINT_BOOT_TRIAL
+      hasPainted.store(true, std::memory_order_release);
+#endif
     }
     // Notify any task blocked in requestUpdateAndWait() that the render is done.
     TaskHandle_t waiter = nullptr;
@@ -129,7 +132,12 @@ void ActivityManager::loop() {
   }
 
   // Radio shutdown can defer a screen change after the outgoing activity has released its resources.
-  if (currentActivity && pendingAction == PendingAction::None) {
+  bool dispatchInput = currentActivity && pendingAction == PendingAction::None;
+#if CROSSPOINT_BOOT_TRIAL
+  // A trial must not open Home, the library, or a book before it is confirmed.
+  dispatchInput = dispatchInput && !boot_trial::pending();
+#endif
+  if (dispatchInput) {
     if (!currentActivity->isHomeActivity() && mappedInput.wasHomeGesture()) {
       if (currentActivity->handleHomeGesture()) {
         return;
@@ -445,6 +453,13 @@ bool ActivityManager::isForegroundHomeShown() const {
   return pendingAction == PendingAction::None && currentActivity && currentActivity->name == "Home" &&
          paintedVisit.load(std::memory_order_acquire) == screenVisit;
 }
+
+#if CROSSPOINT_BOOT_TRIAL
+bool ActivityManager::isForegroundPainted() const {
+  return pendingAction == PendingAction::None && currentActivity && hasPainted.load(std::memory_order_acquire) &&
+         paintedVisit.load(std::memory_order_acquire) == screenVisit;
+}
+#endif
 
 bool ActivityManager::remoteShortcut(const bool readerMenu) {
   if (!isForegroundReader()) return false;

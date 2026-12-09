@@ -42,6 +42,7 @@
 #include <utility>
 #include <vector>
 
+#include "BootTrial.h"
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
 #include "KOReaderCredentialStore.h"
@@ -578,6 +579,10 @@ static bool holdSleepWhileUsbPowered() {
 
 // Enter deep sleep mode
 void enterDeepSleep(bool fromTimeout = false) {
+#if CROSSPOINT_BOOT_TRIAL
+  // The wake would reset an unconfirmed OTA image and roll it back.
+  if (boot_trial::pending()) return;
+#endif
   HalPowerManager::Lock powerLock;  // Ensure we are at normal CPU frequency for sleep preparation
   APP_STATE.lastSleepFromReader = activityManager.isReaderActivity();
 
@@ -693,6 +698,9 @@ void setup() {
 #endif
 #endif
 
+#if CROSSPOINT_BOOT_TRIAL
+  boot_trial::begin();
+#endif
   HalSystem::begin();
   // checkPanic() clears the watchdog capture marker after a successful SD
   // dump, so retain the boot classification for the later activity route.
@@ -932,6 +940,12 @@ void setup() {
   } else if (rebootedFromPanic) {
     // If we rebooted from a panic, go to crash report screen to show the panic info
     activityManager.goToCrashReport();
+#if CROSSPOINT_BOOT_TRIAL
+  } else if (boot_trial::pending()) {
+    // Home indexing and book loading depend on SD contents and can outlast the
+    // trial timeout, so prove health on the lightweight Settings list instead.
+    activityManager.goToSettings();
+#endif
   } else if (resume == BootResume::Silent && snapshotTarget == SILENT_REBOOT_TARGET_READER &&
              !APP_STATE.openEpubPath.empty()) {
     activityManager.goToReader(APP_STATE.openEpubPath);
@@ -977,6 +991,9 @@ void setup() {
 
   mappedInputManager.beginPowerInput(!isSilentReboot || suppressRestartPower, mappedInputManager.isPowerHeld());
   allowSleepAt = millis() + (isSilentReboot ? 0 : 2000);
+#if CROSSPOINT_BOOT_TRIAL
+  boot_trial::setupDone();
+#endif
 }
 
 #ifdef CROSSPOINT_SERIAL_TEST_HOOKS
@@ -1266,6 +1283,10 @@ void loop() {
   // Time blocked in the activity (e.g. a synchronous download) is not idle
   // time, so it is not counted toward auto-sleep.
   lastActivityTime += activityDuration;
+
+#if CROSSPOINT_BOOT_TRIAL
+  if (boot_trial::pending()) boot_trial::loopPass(activityManager.isForegroundPainted());
+#endif
 
   const unsigned long loopDuration = millis() - loopStartTime;
   if (loopDuration > maxLoopDuration) {
