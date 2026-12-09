@@ -409,7 +409,7 @@ Behavior notes:
 
 - You can store up to 8 OPDS servers.
 - OPDS authentication supports HTTP Basic auth. If you use Calibre Content Server with authentication enabled, set it to Basic (not Digest).
-- Lists of dated issues (`Series - YYYY-MM-DD Title`) have a **Download all new** row. Download one issue of a series yourself first; after that, the row gets only newer issues. See [Download all new](docs/opds-download-all-new.md).
+- Lists of books have a **Download all new** row. It works on lists that show the newest book first: it downloads the books above the newest one already on the SD card. Download one book of the list yourself first. See [Download all new](docs/opds-download-all-new.md).
 
 You can also manage OPDS servers from the web interface while in File Transfer mode:
 

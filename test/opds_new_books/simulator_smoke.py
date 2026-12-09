@@ -2,7 +2,7 @@
 """Drive "Download all new" in the desktop simulator against a synthetic OPDS catalog.
 
     pio run -e simulator_x3
-    python3 test/opds_new_issues/simulator_smoke.py .pio/build/simulator_x3/program [screenshot-folder]
+    python3 test/opds_new_books/simulator_smoke.py .pio/build/simulator_x3/program [screenshot-folder]
 
 Manual check, not part of CTest: it needs a simulator build. The catalog runs on localhost and
 the SD card is a temporary folder.
@@ -17,15 +17,15 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-OPEN = (
-    "0:WAIT:Entering activity: Home;400:DOWN;700:DOWN;1000:ENTER;"
-    "1000:WAIT:Entering activity: WifiSelection;800:ENTER;800:WAIT:SCREEN:.*Alpha - "
+LIST = (
+    "0:WAIT:Entering activity: Home;400:DOWN;700:DOWN;1000:ENTER;1000:WAIT:Entering activity: "
+    "WifiSelection;800:ENTER;800:WAIT:SCREEN:.*Download all new;"
 )
-RUN = OPEN + ";500:SHOT:{shots}/list.bmp;700:ENTER"
-# Deliberately unsorted, with an issue repeated on both pages.
+RUN = LIST + "500:SHOT:{shots}/list.bmp;700:ENTER"
+# Newest first, as the feature requires.
 PAGES = {
-    "/opds": (["08", "05", "02"], "/opds/more"),
-    "/opds/more": (["10", "07", "06", "08"], None),
+    "/opds": (["10", "09", "08"], "/opds/more"),
+    "/opds/more": (["07", "06", "05"], None),
     "/search": (["30"], None),
 }
 
@@ -40,13 +40,10 @@ class Catalog(BaseHTTPRequestHandler):
         page = self.path.partition("?")[0]
         if page in PAGES:
             days, following = PAGES[page]
-            titles = [(f"Alpha - 2026-11-{day} Issue", day) for day in days]
-            if self.path == "/opds":
-                titles += [("Beta - 2026-11-09 Issue", "beta"), ("A Novel", "novel")]
             entries = "".join(
-                f'<entry><title>{title}</title><id>urn:{name}</id><link rel="http://opds-spec.org/acquisition"'
-                f' type="application/epub+zip" href="/get/{name}.epub"/></entry>'
-                for title, name in titles
+                f'<entry><title>Issue {n}</title><id>urn:{i}</id><link rel="http://opds-spec.org/acquisition"'
+                f' type="application/epub+zip" href="/get/{n}.epub"/></entry>'
+                for i, n in enumerate(days)
             )
             link = f'<link rel="next" href="{following}"/>' if following else ""
             link += '<link rel="search" type="application/atom+xml" href="/search?q={searchTerms}"/>'
@@ -105,61 +102,82 @@ def main():
                 print("\n".join((result.stdout + result.stderr).splitlines()[-60:]))
                 sys.exit(1)
 
-        def issue(day):
-            return f"Alpha - 2026-11-{day} Issue.epub"
+        def issue(n):
+            return f"Issue {n}.epub"
 
-        run("unseeded", RUN + ";700:WAIT:SCREEN:.*No new issues.*Some series were skipped", [])
-        assert not any(path.startswith("/get/") for path in Catalog.requests)
+        def downloads():
+            return [p for p in Catalog.requests if p.startswith("/get/")]
 
-        # Row 1 is the action, 2 is 11-08, 3 is 11-05. The side buttons (UP, DOWN) turn feed pages.
-        run("seed", OPEN + ";500:RIGHT;900:RIGHT;1300:ENTER;1300:WAIT:Entering activity: Details;700:ENTER;"
-            "700:WAIT:SCREEN:.*Download all new", [issue("05")])
+        nothing = ";700:WAIT:SCREEN:.*No new books to download"
+        no_start = ";700:WAIT:SCREEN:.*No book near the"
+
+        # No book of the list on the card: every page is read, nothing is downloaded.
+        run("no-start", RUN + no_start, [])
+        assert Catalog.requests == ["/opds", "/opds", "/opds/more"], Catalog.requests
+
+        # Row 1 is the action, 2 is Issue 07, 3 is Issue 06. The side buttons (UP, DOWN) turn feed pages.
+        turn = "500:DOWN;500:WAIT:SCREEN:.*Issue 07;"
+        seed = turn + "500:RIGHT;900:RIGHT;1300:ENTER;1300:WAIT:Entering activity: Details;700:ENTER;"
+        run("seed", LIST + seed + "700:WAIT:SCREEN:.*Download all new", [issue("06")])
 
         Catalog.broken = {"/opds/more"}
-        run("page-failure", RUN + ";700:WAIT:SCREEN:.*Failed to parse feed", [issue("05")])
+        run("page-failure", RUN + ";700:WAIT:SCREEN:.*Failed to parse feed", [issue("06")])
+        assert downloads() == []
 
-        # A file that this feature did not save must survive under its own name.
-        foreign = sd / "Books" / issue("06")
-        foreign.write_text("mine")
-        Catalog.broken = {"/get/07.epub"}
-        stopped = [issue("05"), issue("06"), "Alpha - 2026-11-06 Issue (2).epub"]
-        run("issue-failure", RUN + ";700:WAIT:SCREEN:.*Download failed .2/4: Alpha - 2026-11-07", stopped)
-        assert foreign.read_text() == "mine"
-        assert "/get/08.epub" not in Catalog.requests
+        # Oldest first; the first failure stops the run.
+        Catalog.broken = {"/get/08.epub"}
+        stopped = [issue("06"), issue("07")]
+        run("issue-failure", RUN + ";700:WAIT:SCREEN:.*Download failed .2/4: Issue 08", stopped)
+        assert downloads() == ["/get/07.epub", "/get/08.epub"], Catalog.requests
 
-        # The simulator reads input only between transfers, so this cancel lands before the third issue.
+        # The simulator reads input only between transfers, so this cancel lands before the third book.
         Catalog.broken = set()
         Catalog.delay = 2
-        cancelled = stopped + [issue("07"), issue("08")]
+        cancelled = stopped + [issue("08"), issue("09")]
         run("cancel", RUN + ";700:WAIT:SCREEN:.*1/3: ;300:BACK:1;300:WAIT:SCREEN:.*Download all new", cancelled)
         assert "/get/10.epub" not in Catalog.requests
 
+        # Retry stops at Issue 09 on the first page; the second page is not read.
         Catalog.delay = 0
         everything = cancelled + [issue("10")]
-        run("resume", RUN + ";700:WAIT:SCREEN:.*New issues downloaded: 1", everything)
-        assert [p for p in Catalog.requests if p.startswith("/get/")] == ["/get/10.epub"]
+        run("resume", RUN + ";700:WAIT:SCREEN:.*New books downloaded: 1", everything)
+        assert Catalog.requests == ["/opds", "/opds", "/get/10.epub"], Catalog.requests
 
-        # Deleting a book does not bring it back.
-        (sd / "Books" / issue("10")).unlink()
-        everything.remove(issue("10"))
         # Started from the second page, also after going Back, the scan still begins at the first.
-        turn = "500:DOWN;500:WAIT:SCREEN:.*2026-11-07;"
-        back = "500:BACK;500:WAIT:SCREEN:.*2026-11-05;"
-        second = RUN.replace("Alpha - ;", f"Alpha - ;{turn}{back}{turn}", 1)
-        run("nothing-new", second + ";700:WAIT:SCREEN:.*No new issues", everything)
-        assert Catalog.requests == ["/opds", "/opds/more"] * 3, Catalog.requests
+        back = "500:BACK;500:WAIT:SCREEN:.*Issue 10;"
+        run("nothing-new", LIST + turn + back + turn + "700:ENTER" + nothing, everything)
+        assert Catalog.requests == ["/opds", "/opds/more"] * 2 + ["/opds"], Catalog.requests
 
         # Search from the second page, then Back: the run scans the catalog list, not the results.
         # Keyboard: type the first key, then wrap to OK at the end of the last row.
         search = (
             f"{turn}500:LEFT;500:WAIT:Entering activity: Keyboard;500:ENTER;900:UP;1300:LEFT;1700:ENTER;"
-            "1700:WAIT:SCREEN:.*2026-11-30;500:SHOT:{shots}/search.bmp;700:BACK;700:WAIT:SCREEN:.*Test.*2026-11-07;"
+            "1700:WAIT:SCREEN:.*Issue 30;500:SHOT:{shots}/search.bmp;700:BACK;700:WAIT:SCREEN:.*Test.*Issue 07;"
         )
-        run("search-back", RUN.replace("Alpha - ;", f"Alpha - ;{search}", 1) + ";700:WAIT:SCREEN:.*No new issues", everything)
+        run("search-back", LIST + search + "700:ENTER" + nothing, everything)
         found = Catalog.requests[2]
         assert found.startswith("/search?q="), Catalog.requests
-        lists = ["/opds", "/opds/more"]
-        assert Catalog.requests == lists + [found, "/opds/more"] + lists, Catalog.requests
+        assert Catalog.requests == ["/opds", "/opds/more", found, "/opds/more", "/opds"], Catalog.requests
 
+        # Two books with one file name: the second is not saved over the first.
+        PAGES["/opds"] = (["11", "11", "10"], "/opds/more")
+        everything.append(issue("11"))
+        run("same-name", RUN + ";700:WAIT:SCREEN:.*A file with this name.*2/2: Issue 11", everything)
+        assert downloads() == ["/get/11.epub"], Catalog.requests
+
+        # A backup left by an interrupted replacement counts as the book and stays as it is.
+        PAGES["/opds"] = (["12", "11"], "/opds/more")
+        backup = sd / "Books" / (issue("12") + ".bak")
+        backup.write_text("mine")
+        run("backup", RUN + nothing, everything + [backup.name])
+        assert backup.read_text() == "mine" and downloads() == []
+
+        # Another download folder has none of the books: nothing is downloaded.
+        (sd / "Other").mkdir()
+        (config / "settings.json").write_text(
+            json.dumps({"pluginsEnabled": 0, "opdsDownloadFolder": "/Other", "opdsFilenameFormat": 2})
+        )
+        run("other-folder", RUN + no_start, everything + [backup.name])
+        assert downloads() == [] and not any((sd / "Other").iterdir())
 
 main()

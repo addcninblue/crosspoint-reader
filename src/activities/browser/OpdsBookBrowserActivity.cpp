@@ -36,8 +36,7 @@
 #include "util/BookCacheUtils.h"
 #include "util/OpdsFeedError.h"
 #include "util/OpdsFilename.h"
-#include "util/OpdsIssue.h"
-#include "util/OpdsNewIssues.h"
+#include "util/OpdsNewBooks.h"
 #include "util/UrlUtils.h"
 
 namespace fui = freeink::ui;
@@ -102,7 +101,6 @@ void OpdsBookBrowserActivity::onEnter() {
   opdsClient.resetAuthState();
   opdsClient.setAcceptLanguage(uiAcceptLanguage());
   opdsClient.onStatus(&OpdsBookBrowserActivity::onClientStatus, this);
-  OpdsNewIssues::removeLeftover();
 
   state = State::CHECK_WIFI;
   statusMessage = tr(STR_CHECKING_WIFI);
@@ -123,7 +121,7 @@ void OpdsBookBrowserActivity::activateIndex(const int index) {
   app.clearTapFlash();
   const auto& entry = entries[index];
   if (isDownloadNewRow(entry)) {
-    downloadNewIssues();
+    downloadNewBooks();
     return;
   }
   entry.type == OpdsEntryType::BOOK ? openPublicationDetail(entry) : navigateToEntry(entry);
@@ -212,7 +210,7 @@ void OpdsBookBrowserActivity::buildScreen(UiScreen& screen) {
   screenHeader(screen, browserTitle());
   if (buildStatusScreen(screen, /*boldError=*/false, /*showDownloadTotal=*/true)) return;
   if (state == State::DONE) {
-    catalogCenteredBlock(screen, {{statusMessage.c_str(), true}, {summaryNotes.c_str()}});
+    catalogCenteredBlock(screen, {{statusMessage.c_str(), true}, {doneNote}});
     return;
   }
   buildBrowsingScreen(screen);
@@ -399,11 +397,12 @@ void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
   nav.reset();
   entries = parser.takeEntries();
 
-  // The parser leaves spare capacity, so the row does not reallocate the feed.
-  OpdsIssue issue;
-  if (entries.size() < entries.capacity() && std::any_of(entries.begin(), entries.end(), [&](const OpdsEntry& entry) {
-        return entry.type == OpdsEntryType::BOOK && parseOpdsIssue(entry.title, issue);
-      })) {
+  // The parser leaves spare capacity, so the row does not reallocate the feed. A grouped feed
+  // only previews each group, so it is not one newest-first list.
+  const auto isBook = [](const OpdsEntry& entry) { return entry.type == OpdsEntryType::BOOK; };
+  const auto isGrouped = [](const OpdsEntry& entry) { return !entry.heading.empty() || entry.id == OPDS_SEE_ALL_ID; };
+  if (entries.size() < entries.capacity() && std::any_of(entries.begin(), entries.end(), isBook) &&
+      std::none_of(entries.begin(), entries.end(), isGrouped)) {
     OpdsEntry row;  // navigation without an href: see isDownloadNewRow()
     row.title = tr(STR_OPDS_DOWNLOAD_NEW);
     entries.insert(entries.begin(), std::move(row));
@@ -542,7 +541,7 @@ std::string OpdsBookBrowserActivity::downloadDestination(const OpdsEntry& book) 
 
 // A purchase link (or any misbehaving endpoint) can answer 200 with an HTML
 // page; a real EPUB is a ZIP container. Check the magic before accepting the
-// file, then register it with the caches. False = rejected.
+// file, then register it with the caches. False = rejected (fail() called).
 bool OpdsBookBrowserActivity::verifyAndRegisterEpub(const std::string& filename) {
   uint8_t magic[4] = {0};
   {
@@ -555,6 +554,7 @@ bool OpdsBookBrowserActivity::verifyAndRegisterEpub(const std::string& filename)
   if (!(magic[0] == 'P' && magic[1] == 'K' && magic[2] == 3 && magic[3] == 4)) {
     LOG_ERR("OPDS", "Downloaded file is not an EPUB (magic %02x%02x%02x%02x)", magic[0], magic[1], magic[2], magic[3]);
     Storage.remove(filename.c_str());
+    fail(StrId::STR_OPDS_NOT_A_BOOK);
     return false;
   }
   clearBookCache(filename);
@@ -598,13 +598,7 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book) {
   }
 
   const auto result = downloadWithAuth(downloadUrl, filename);
-  if (result == HttpDownloader::OK) {
-    if (!verifyAndRegisterEpub(filename)) {
-      fail(StrId::STR_OPDS_NOT_A_BOOK);
-      return;
-    }
-    recordIssue(book);  // best effort: the book itself is saved
-  }
+  if (result == HttpDownloader::OK && !verifyAndRegisterEpub(filename)) return;
   finishDownload(result);
 }
 
@@ -644,142 +638,117 @@ HttpDownloader::DownloadError OpdsBookBrowserActivity::downloadWithAuth(const st
   return result;
 }
 
-bool OpdsBookBrowserActivity::recordIssue(const OpdsEntry& book) const {
-  OpdsIssue issue;
-  return !parseOpdsIssue(book.title, issue) ||
-         recordOpdsIssue(opdsSourceKey(server.url, server.username), issue, opdsIssueKey(book.id, book.title));
-}
-
 // The feed parsers drop navigation entries without an href, so a server cannot produce this row.
 bool OpdsBookBrowserActivity::isDownloadNewRow(const OpdsEntry& entry) {
   return entry.type == OpdsEntryType::NAVIGATION && entry.href.empty();
 }
 
-void OpdsBookBrowserActivity::downloadNewIssues() {
+void OpdsBookBrowserActivity::downloadNewBooks() {
   beginDownload(tr(STR_OPDS_CHECKING_NEW));
   {
     RenderLock lock;
     releaseEntries();  // every path below reloads the feed
-    if (auto* fcm = renderer.getFontCacheManager()) fcm->releaseSdFontCaches();
   }
-  auto result = NewIssuesResult::Failed;
+  auto result = NewBooksResult::Failed;
   {
-    auto issues = makeUniqueNoThrow<OpdsNewIssues>(opdsSourceKey(server.url, server.username));
-    if (!issues) {
-      LOG_ERR("OPDS", "OOM: %u byte download list", static_cast<unsigned>(sizeof(OpdsNewIssues)));
+    // Heap, not stack: the offsets are larger than a stack frame may be, and are freed after the run.
+    auto books = makeUniqueNoThrow<OpdsNewBooks>();
+    if (!books) {
+      LOG_ERR("OPDS", "OOM: %u byte download list", static_cast<unsigned>(sizeof(OpdsNewBooks)));
       fail(StrId::STR_MEMORY_ERROR);
       return;
     }
     unsigned downloaded = 0;
-    result = scanNewIssues(*issues);
-    if (result == NewIssuesResult::Done) result = downloadQueuedIssues(*issues, downloaded);
-    if (result == NewIssuesResult::Done) showNewIssuesSummary(*issues, downloaded);
+    result = queueNewBooks(*books);
+    if (result == NewBooksResult::Done) result = downloadQueuedBooks(*books, downloaded);
+    if (result == NewBooksResult::Done) {
+      char count[64];
+      snprintf(count, sizeof(count), tr(STR_OPDS_NEW_COUNT), downloaded);
+      {
+        RenderLock lock;
+        statusMessage = downloaded > 0 ? count : tr(STR_OPDS_NEW_NONE);
+        doneNote = books->skippedUnsupported() ? tr(STR_OPDS_NEW_UNSUPPORTED) : "";
+        state = State::DONE;
+      }
+      requestUpdate();
+    }
   }
-  if (result == NewIssuesResult::Cancelled) finishDownload(HttpDownloader::ABORTED);
+  if (result == NewBooksResult::Cancelled) finishDownload(HttpDownloader::ABORTED);
 }
 
-// Reads the whole list before any download: the order of a feed is not guaranteed, and a download
-// moves the checkpoint past everything older.
-OpdsBookBrowserActivity::NewIssuesResult OpdsBookBrowserActivity::scanNewIssues(OpdsNewIssues& issues) {
-  if (!issues.begin()) {
+// Reads the list from its first page up to the first book already on the SD card.
+OpdsBookBrowserActivity::NewBooksResult OpdsBookBrowserActivity::queueNewBooks(OpdsNewBooks& books) {
+  if (!books.begin()) {
     fail(StrId::STR_OPDS_NEW_STORAGE_ERROR);
-    return NewIssuesResult::Failed;
+    return NewBooksResult::Failed;
   }
-  opdsTransport.setChunkGuard([](void* ctx) { return static_cast<OpdsBookBrowserActivity*>(ctx)->pumpCancelInput(); },
-                              this);
-  const ScopedCleanup clearGuard{[this] { opdsTransport.setChunkGuard(nullptr, nullptr); }};
-
+  const auto destination = [this](const OpdsEntry& book) { return downloadDestination(book); };
   std::string url = UrlUtils::buildUrl(server.url, listStartPath);
-  for (unsigned page = 1;; ++page) {
-    if (!issues.visitPage(url)) {
-      fail(StrId::STR_OPDS_NEW_INCOMPLETE);
-      return NewIssuesResult::Failed;
-    }
+  for (size_t page = 1; page <= OpdsNewBooks::MAX_PAGES; ++page) {
     setProgressMessage(std::string(tr(STR_OPDS_CHECKING_NEW)) + " (" + std::to_string(page) + ")");
     std::string next;
+    bool truncated = false;
+    auto added = OpdsNewBooks::PageResult::StorageError;
     {
       OpdsFeedParser parser;
       const auto status = opdsClient.fetchFeed(url, parser);
       if (opdsClient.tokensDirty()) persistTokens();
-      if (!pumpCancelInput()) return NewIssuesResult::Cancelled;
+      if (!pumpCancelInput()) return NewBooksResult::Cancelled;
       if (status != freeink::opds::OpdsClient::FetchStatus::Ok) {
         failFeed(status);
-        return NewIssuesResult::Failed;
+        return NewBooksResult::Failed;
       }
       next = parser.getNextPageUrl();
-      const bool truncated = parser.truncated();
-      const auto added = issues.addPage(parser.takeEntries(), truncated, url);
-      if (added != OpdsNewIssues::PageResult::Ok) {
-        fail(added == OpdsNewIssues::PageResult::Incomplete ? StrId::STR_OPDS_NEW_INCOMPLETE
-                                                            : StrId::STR_OPDS_NEW_STORAGE_ERROR);
-        return NewIssuesResult::Failed;
-      }
+      truncated = parser.truncated();
+      added = books.addPage(parser.takeEntries(), url, destination);
     }
-    if (next.empty()) break;
+    if (added == OpdsNewBooks::PageResult::Found) {
+      if (books.finish()) return NewBooksResult::Done;
+      added = OpdsNewBooks::PageResult::StorageError;
+    }
+    if (added == OpdsNewBooks::PageResult::StorageError) {
+      fail(StrId::STR_OPDS_NEW_STORAGE_ERROR);
+      return NewBooksResult::Failed;
+    }
+    // A truncated page may hide the book that is on the card.
+    if (added == OpdsNewBooks::PageResult::TooMany || truncated || next.empty()) break;
     url = UrlUtils::buildUrl(url, next);
   }
-  if (!issues.finishScan()) {
-    fail(StrId::STR_OPDS_NEW_STORAGE_ERROR);
-    return NewIssuesResult::Failed;
-  }
-  return NewIssuesResult::Done;
+  fail(StrId::STR_OPDS_NEW_NO_START);
+  return NewBooksResult::Failed;
 }
 
-// Oldest first, stopping at the first failure: the checkpoint then still precedes every issue that
-// was not downloaded, and the next run retries them.
-OpdsBookBrowserActivity::NewIssuesResult OpdsBookBrowserActivity::downloadQueuedIssues(const OpdsNewIssues& issues,
-                                                                                       unsigned& downloaded) {
+// Oldest first, stopping at the first failure: the next run stops at the newest book saved so far
+// and retries the rest.
+OpdsBookBrowserActivity::NewBooksResult OpdsBookBrowserActivity::downloadQueuedBooks(const OpdsNewBooks& books,
+                                                                                     unsigned& downloaded) {
   OpdsEntry book;
-  for (size_t i = 0; i < issues.size(); ++i) {
-    if (!pumpCancelInput()) return NewIssuesResult::Cancelled;
-    if (!issues.read(i, book)) {
+  for (size_t i = 0; i < books.size(); ++i) {
+    if (!pumpCancelInput()) return NewBooksResult::Cancelled;
+    if (!books.read(i, book)) {
       LOG_ERR("OPDS", "Cannot read the download list");
       fail(StrId::STR_OPDS_NEW_STORAGE_ERROR);
-      return NewIssuesResult::Failed;
+      return NewBooksResult::Failed;
     }
-    const std::string label = std::to_string(i + 1) + "/" + std::to_string(issues.size()) + ": " + book.title;
+    const std::string label = std::to_string(i + 1) + "/" + std::to_string(books.size()) + ": " + book.title;
     setProgressMessage(label);
-    const std::string filename = unusedOpdsBookPath(downloadDestination(book));
-    const auto result = filename.empty() ? HttpDownloader::FILE_ERROR : downloadWithAuth(book.href, filename);
-    if (result == HttpDownloader::ABORTED) return NewIssuesResult::Cancelled;
+    const std::string filename = downloadDestination(book);
+    // Two books of the list can have the same file name; never replace a file.
+    if (opdsBookOnCard(filename)) {
+      fail(StrId::STR_OPDS_NEW_NAME_TAKEN, label);
+      return NewBooksResult::Failed;
+    }
+    const auto result = downloadWithAuth(book.href, filename);
+    if (result == HttpDownloader::ABORTED) return NewBooksResult::Cancelled;
     if (result != HttpDownloader::OK) {
-      LOG_ERR("OPDS", "Issue download failed: %d", static_cast<int>(result));
+      LOG_ERR("OPDS", "Download failed: %d", static_cast<int>(result));
       fail(StrId::STR_DOWNLOAD_FAILED, label);
-      return NewIssuesResult::Failed;
+      return NewBooksResult::Failed;
     }
-    if (!verifyAndRegisterEpub(filename)) {
-      fail(StrId::STR_OPDS_NOT_A_BOOK, label);
-      return NewIssuesResult::Failed;
-    }
-    if (!recordIssue(book)) {
-      Storage.remove(filename.c_str());  // the next run would save it a second time
-      fail(StrId::STR_OPDS_NEW_STORAGE_ERROR, label);
-      return NewIssuesResult::Failed;
-    }
+    if (!verifyAndRegisterEpub(filename)) return NewBooksResult::Failed;
     ++downloaded;
   }
-  return NewIssuesResult::Done;
-}
-
-void OpdsBookBrowserActivity::showNewIssuesSummary(const OpdsNewIssues& issues, const unsigned downloaded) {
-  char count[64];
-  snprintf(count, sizeof(count), tr(STR_OPDS_NEW_COUNT), downloaded);
-  std::string notes;
-  const auto addNote = [&notes](const bool show, const char* text) {
-    if (!show) return;
-    if (!notes.empty()) notes += ' ';
-    notes += text;
-  };
-  addNote(issues.hasMore(), tr(STR_OPDS_NEW_MORE));
-  addNote(issues.skippedUnseeded(), tr(STR_OPDS_NEW_UNSEEDED));
-  addNote(issues.skippedUnsupported(), tr(STR_OPDS_NEW_UNSUPPORTED));
-  {
-    RenderLock lock;
-    statusMessage = downloaded > 0 ? count : tr(STR_OPDS_NEW_NONE);
-    summaryNotes = std::move(notes);
-    state = State::DONE;
-  }
-  requestUpdate();
+  return NewBooksResult::Done;
 }
 
 void OpdsBookBrowserActivity::setProgressMessage(std::string message) {
@@ -855,10 +824,7 @@ void OpdsBookBrowserActivity::downloadLcpBook(const OpdsEntry& book) {
     finishDownload(result);
     return;
   }
-  if (!verifyAndRegisterEpub(filename)) {
-    fail(StrId::STR_OPDS_NOT_A_BOOK);
-    return;
-  }
+  if (!verifyAndRegisterEpub(filename)) return;
 
   pendingLcpLicense = std::move(license);
   pendingLcpLicenseText = std::move(licenseText);

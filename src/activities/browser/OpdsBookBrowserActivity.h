@@ -12,7 +12,7 @@
 #include "activities/CatalogActivity.h"
 #include "network/OpdsHttpTransport.h"
 
-class OpdsNewIssues;
+class OpdsNewBooks;
 struct DetailsSpec;
 
 /**
@@ -131,18 +131,15 @@ class OpdsBookBrowserActivity final : public CatalogActivity {
   bool verifyAndRegisterEpub(const std::string& filename);
   // Downloads with the catalog's credentials, signing in again once on a 401.
   HttpDownloader::DownloadError downloadWithAuth(const std::string& url, const std::string& filename);
-  // Notes a dated issue as downloaded from this catalog. True when there was nothing to note.
-  bool recordIssue(const OpdsEntry& book) const;
 
-  // "Download all new": a row above a list of dated issues. See docs/opds-download-all-new.md.
-  enum class NewIssuesResult { Done, Cancelled, Failed };  // Failed: fail() was called
+  // "Download all new": a row above a list of books. See docs/opds-download-all-new.md.
+  enum class NewBooksResult { Done, Cancelled, Failed };  // Failed: fail() was called
   static bool isDownloadNewRow(const OpdsEntry& entry);
-  void downloadNewIssues();
-  NewIssuesResult scanNewIssues(OpdsNewIssues& issues);
-  NewIssuesResult downloadQueuedIssues(const OpdsNewIssues& issues, unsigned& downloaded);
-  void showNewIssuesSummary(const OpdsNewIssues& issues, unsigned downloaded);
+  void downloadNewBooks();
+  NewBooksResult queueNewBooks(OpdsNewBooks& books);
+  NewBooksResult downloadQueuedBooks(const OpdsNewBooks& books, unsigned& downloaded);
   void setProgressMessage(std::string message);
-  std::string summaryNotes;  // second paragraph of the State::DONE screen
+  const char* doneNote = "";  // second line of the State::DONE screen
   // Fulfilled LCP book awaiting its passphrase (path + parsed license).
   freeink::content::LcpLicense pendingLcpLicense;
   // Raw license JSON, kept verbatim for the /unlock request body.
