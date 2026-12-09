@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "BootTrial.h"
 #include "GfxRenderer.h"
 #include "MappedInputManager.h"
 #include "settings/SettingsSection.h"
@@ -72,6 +73,10 @@ class ActivityManager {
   uint32_t screenVisit = 0;
   // The screen visit whose frame the render task painted last.
   std::atomic<uint32_t> paintedVisit{0};
+#if CROSSPOINT_BOOT_TRIAL
+  // Set after the render task's first paint, since paintedVisit starts equal to screenVisit.
+  std::atomic<bool> hasPainted{false};
+#endif
 
  public:
   explicit ActivityManager(GfxRenderer& renderer, MappedInputManager& mappedInput);
@@ -117,6 +122,10 @@ class ActivityManager {
   bool remoteClick(RemoteButton button);
   // Home is in front and has painted a frame of its own (not one left from the screen before).
   bool isForegroundHomeShown() const;
+#if CROSSPOINT_BOOT_TRIAL
+  // The render task has painted the current screen.
+  bool isForegroundPainted() const;
+#endif
   uint32_t visit() const { return screenVisit; }
   bool remoteTurn(bool forward, bool chapter);
   // A remote button mapped to the reader menu (true) or to a new clipping (false).
